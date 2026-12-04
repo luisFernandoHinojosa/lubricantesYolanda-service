@@ -40,3 +40,8 @@ export const reporteEmpleados = asyncHandler(async (req, res) => {
     const data = await reportesService.getReporteEmpleados(req.query);
     res.status(200).json({ status: 'success', data });
 });
+
+export const reporteArqueoSemanal = asyncHandler(async (req, res) => {
+    const data = await reportesService.getReporteArqueoSemanal(req.query);
+    res.status(200).json({ status: 'success', data });
+});

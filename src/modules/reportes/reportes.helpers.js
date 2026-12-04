@@ -5,6 +5,20 @@ import { aFechaLocal, fechaLocal, inicioDelMes, inicioDelDia, finDelDia } from '
 dayjs.extend(utc);
 
 /**
+ * Rango de la semana (lunes a domingo, hora de Bolivia) que contiene la fecha dada.
+ * Devuelve las fechas como 'YYYY-MM-DD'.
+ */
+export const semanaDe = (fecha = fechaLocal()) => {
+    const dia = dayjs.utc(aFechaLocal(fecha));
+    const desdeLunes = (dia.day() + 6) % 7; // 0 = lunes … 6 = domingo
+    const lunes = dia.subtract(desdeLunes, 'day');
+    return {
+        desde: lunes.format('YYYY-MM-DD'),
+        hasta: lunes.add(6, 'day').format('YYYY-MM-DD'),
+    };
+};
+
+/**
  * Normaliza un rango de fechas a días completos en hora de Bolivia.
  * Si no se proveen, usa el mes actual.
  */

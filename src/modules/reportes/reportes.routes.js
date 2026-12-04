@@ -18,4 +18,6 @@ router.get('/clientes', reportesController.reporteClientes);
 
 router.get('/empleados', reportesController.reporteEmpleados);
 
+router.get('/arqueo-semanal', reportesController.reporteArqueoSemanal);
+
 export default router;

@@ -1,9 +1,10 @@
 import { Op, fn, col, literal } from 'sequelize';
 import db from '../../database/index.js';
 import { METODOS_PAGO_VALIDOS } from '../../constants/business.constants.js';
+import { BusinessRuleError } from '../../errors/AppError.js';
 import {
     parseDateRange, getPeriodoAnterior, calcularVariacion,
-    formatCurrency, porcentaje, getGroupByExpression
+    formatCurrency, porcentaje, getGroupByExpression, semanaDe
 } from './reportes.helpers.js';
 
 const {
@@ -1008,4 +1009,395 @@ export const getReporteEmpleados = async (query = {}) => {
     }
 
     return { resumen, rendimiento_ventas, productividad };
+};
+
+// ─── Arqueo semanal ──────────────────────────────────────────────────────────
+// Inventario: el stock en una fecha pasada se reconstruye desde el stock actual
+// restando los movimientos del kardex posteriores a esa fecha:
+//   stock_final   = stock_actual − movimientos posteriores al fin del período
+//   stock_inicial = stock_final  − movimientos dentro del período
+// Así cada fila cumple:
+//   inicial + ingresos − ventas + devoluciones + anulaciones ± ajustes ± traslados = final
+// Las cantidades están en la unidad base del producto (el kardex guarda unidades base).
+// ─────────────────────────────────────────────────────────────────────────────
+
+const BUCKETS_ARQUEO = [
+    'ingresos', 'ventas', 'devoluciones', 'anulaciones',
+    'ajustes_positivos', 'ajustes_negativos', 'traslados_entrada', 'traslados_salida',
+];
+
+// Signo de cada bucket sobre el stock
+const SIGNO_BUCKET = {
+    ingresos: 1, ventas: -1, devoluciones: 1, anulaciones: 1,
+    ajustes_positivos: 1, ajustes_negativos: -1, traslados_entrada: 1, traslados_salida: -1,
+};
+
+/**
+ * Clasifica un grupo de movimientos del kardex en un bucket del arqueo, según el
+ * alcance del reporte (una sucursal o todas). Devuelve null si no afecta al alcance.
+ */
+const clasificarMovimientoKardex = (m, id_sucursal) => {
+    const enAlcance = (suc) => !id_sucursal || suc === id_sucursal;
+
+    switch (m.tipo) {
+        case 'INGRESO':
+            return enAlcance(m.suc_destino) ? 'ingresos' : null;
+        case 'VENTA':
+            return enAlcance(m.suc_origen) ? 'ventas' : null;
+        case 'DEVOLUCION':
+            return enAlcance(m.suc_destino) ? 'devoluciones' : null;
+        case 'ANULACION':
+            return enAlcance(m.suc_destino) ? 'anulaciones' : null;
+        case 'AJUSTE':
+            // El ajuste negativo registra origen; el positivo, destino
+            if (m.tiene_origen) return enAlcance(m.suc_origen) ? 'ajustes_negativos' : null;
+            return enAlcance(m.suc_destino) ? 'ajustes_positivos' : null;
+        case 'TRASLADO': {
+            // Sin filtro de sucursal un traslado no cambia el stock total
+            if (!id_sucursal) return null;
+            const sale = m.suc_origen === id_sucursal;
+            const entra = m.suc_destino === id_sucursal;
+            if (sale === entra) return null;
+            return entra ? 'traslados_entrada' : 'traslados_salida';
+        }
+        default:
+            return null;
+    }
+};
+
+const redondearCantidad = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+
+export const getReporteArqueoSemanal = async (query = {}) => {
+    const { id_sucursal, id_categoria } = query;
+
+    // Sin fechas → semana actual (lunes a domingo)
+    const rango = (!query.desde && !query.hasta)
+        ? semanaDe()
+        : { desde: query.desde || query.hasta, hasta: query.hasta || query.desde };
+    const { start, end } = parseDateRange(rango.desde, rango.hasta);
+
+    if (start > end) {
+        throw new BusinessRuleError('La fecha "desde" no puede ser posterior a la fecha "hasta".', 'RANGO_FECHAS_INVALIDO');
+    }
+
+    const filtroSucursal = id_sucursal ? 'AND u."id_sucursal" = :id_sucursal' : '';
+    const replacements = { start, end, ...(id_sucursal ? { id_sucursal } : {}) };
+
+    // ── 1. Stock actual por producto (y su valor al costo de cada lote) ───────
+    const stockActualRows = await sequelize.query(`
+        SELECT l."id_producto",
+               SUM(sd."cantidad_actual") AS cantidad,
+               SUM(sd."cantidad_actual" * COALESCE(l."costo_compra_unitario", 0)) AS valor_costo
+        FROM "StockDistribucion" sd
+        JOIN "Lotes" l ON l."id" = sd."id_lote"
+        LEFT JOIN "UbicacionesFisicas" uf ON uf."id" = sd."id_ubicacion_fisica"
+        LEFT JOIN "Ubicaciones" u ON u."id" = COALESCE(sd."id_ubicacion", uf."id_ubicacion")
+        WHERE sd."esta_activo" = true
+        ${filtroSucursal}
+        GROUP BY l."id_producto"
+    `, { replacements, type: sequelize.QueryTypes.SELECT });
+
+    // ── 2. Movimientos del kardex desde el inicio del período ─────────────────
+    const kardexRows = await sequelize.query(`
+        SELECT l."id_producto",
+               k."tipo_movimiento" AS tipo,
+               (k."fecha" > :end) AS posterior,
+               uo."id_sucursal" AS suc_origen,
+               ud."id_sucursal" AS suc_destino,
+               (k."id_ubicacion_origen" IS NOT NULL OR k."id_ubicacion_fisica_origen" IS NOT NULL) AS tiene_origen,
+               SUM(k."cantidad") AS cantidad
+        FROM "KardexMovimientos" k
+        JOIN "Lotes" l ON l."id" = k."id_lote"
+        LEFT JOIN "UbicacionesFisicas" ufo ON ufo."id" = k."id_ubicacion_fisica_origen"
+        LEFT JOIN "Ubicaciones" uo ON uo."id" = COALESCE(k."id_ubicacion_origen", ufo."id_ubicacion")
+        LEFT JOIN "UbicacionesFisicas" ufd ON ufd."id" = k."id_ubicacion_fisica_destino"
+        LEFT JOIN "Ubicaciones" ud ON ud."id" = COALESCE(k."id_ubicacion_destino", ufd."id_ubicacion")
+        WHERE k."esta_activo" = true
+          AND k."fecha" >= :start
+        GROUP BY 1, 2, 3, 4, 5, 6
+    `, { replacements, type: sequelize.QueryTypes.SELECT });
+
+    // ── 3. Ventas del período por producto (unidades base e importe) ─────────
+    const ventasProductoRows = await sequelize.query(`
+        SELECT dv."id_producto",
+               SUM(dv."cantidad" * dv."factor_aplicado") AS unidades,
+               SUM(dv."subtotal") AS importe
+        FROM "Detalle_Ventas" dv
+        JOIN "Ventas" v ON v."id" = dv."id_venta"
+        WHERE v."esta_activo" = true
+          AND dv."esta_activo" IS NOT FALSE
+          AND v."createdAt" BETWEEN :start AND :end
+          ${id_sucursal ? 'AND v."id_sucursal" = :id_sucursal' : ''}
+        GROUP BY dv."id_producto"
+    `, { replacements, type: sequelize.QueryTypes.SELECT });
+
+    // ── 4. Armar el arqueo por producto ──────────────────────────────────────
+    const porProducto = new Map();
+    const registro = (id) => {
+        if (!porProducto.has(id)) {
+            porProducto.set(id, {
+                stock_actual: 0, valor_costo_actual: 0, posterior: 0,
+                ...Object.fromEntries(BUCKETS_ARQUEO.map((b) => [b, 0])),
+            });
+        }
+        return porProducto.get(id);
+    };
+
+    stockActualRows.forEach((r) => {
+        const reg = registro(r.id_producto);
+        reg.stock_actual = parseFloat(r.cantidad) || 0;
+        reg.valor_costo_actual = parseFloat(r.valor_costo) || 0;
+    });
+
+    kardexRows.forEach((m) => {
+        const bucket = clasificarMovimientoKardex(m, id_sucursal);
+        if (!bucket) return;
+        const cantidad = parseFloat(m.cantidad) || 0;
+        const reg = registro(m.id_producto);
+        if (m.posterior) {
+            reg.posterior += SIGNO_BUCKET[bucket] * cantidad;
+        } else {
+            reg[bucket] += cantidad;
+        }
+    });
+
+    const ventasPorProducto = new Map(ventasProductoRows.map((r) => [r.id_producto, {
+        unidades: parseFloat(r.unidades) || 0,
+        importe: parseFloat(r.importe) || 0,
+    }]));
+    ventasPorProducto.forEach((_, id) => registro(id));
+
+    const idsProducto = [...porProducto.keys()];
+
+    const productosInfo = idsProducto.length === 0 ? [] : await Producto.findAll({
+        where: { id: { [Op.in]: idsProducto }, ...(id_categoria ? { id_categoria } : {}) },
+        attributes: ['id', 'nombre_comercial', 'codigo_producto', 'codigo_barras', 'stock_minimo'],
+        include: [
+            { model: Categoria, as: 'categoria', attributes: ['nombre'] },
+            { model: db.Marca, as: 'marca', attributes: ['nombre'] },
+            { model: db.UnidadMedida, as: 'unidad_medida', attributes: ['nombre', 'abreviatura'] },
+        ],
+    });
+
+    // Costo del último lote: respaldo para productos que hoy no tienen stock
+    const costoUltimoLote = new Map();
+    if (productosInfo.length > 0) {
+        const lotesRows = await sequelize.query(`
+            SELECT DISTINCT ON (l."id_producto") l."id_producto", l."costo_compra_unitario"
+            FROM "Lotes" l
+            WHERE l."id_producto" IN (:ids)
+            ORDER BY l."id_producto", l."fecha_ingreso" DESC
+        `, { replacements: { ids: productosInfo.map((p) => p.id) }, type: sequelize.QueryTypes.SELECT });
+        lotesRows.forEach((r) => costoUltimoLote.set(r.id_producto, parseFloat(r.costo_compra_unitario) || 0));
+    }
+
+    const productos = productosInfo.map((p) => {
+        const reg = porProducto.get(p.id);
+        const netoPeriodo = BUCKETS_ARQUEO.reduce((acc, b) => acc + SIGNO_BUCKET[b] * reg[b], 0);
+        const stockFinal = reg.stock_actual - reg.posterior;
+        const stockInicial = stockFinal - netoPeriodo;
+        const costoUnitario = reg.stock_actual > 0
+            ? reg.valor_costo_actual / reg.stock_actual
+            : (costoUltimoLote.get(p.id) || 0);
+        const venta = ventasPorProducto.get(p.id) || { unidades: 0, importe: 0 };
+        const stockMinimo = parseFloat(p.stock_minimo) || 0;
+
+        return {
+            id: p.id,
+            codigo: p.codigo_producto || p.codigo_barras || '',
+            nombre: p.nombre_comercial,
+            categoria: p.categoria?.nombre || 'Sin categoría',
+            marca: p.marca?.nombre || '',
+            unidad: p.unidad_medida?.abreviatura || p.unidad_medida?.nombre || '',
+            stock_inicial: redondearCantidad(stockInicial),
+            ingresos: redondearCantidad(reg.ingresos),
+            ventas: redondearCantidad(reg.ventas),
+            devoluciones: redondearCantidad(reg.devoluciones),
+            anulaciones: redondearCantidad(reg.anulaciones),
+            ajustes: redondearCantidad(reg.ajustes_positivos - reg.ajustes_negativos),
+            traslados: redondearCantidad(reg.traslados_entrada - reg.traslados_salida),
+            stock_final: redondearCantidad(stockFinal),
+            stock_actual: redondearCantidad(reg.stock_actual),
+            stock_minimo: stockMinimo,
+            bajo_minimo: stockMinimo > 0 && stockFinal <= stockMinimo,
+            unidades_vendidas_netas: redondearCantidad(reg.ventas - reg.anulaciones - reg.devoluciones),
+            importe_vendido: formatCurrency(venta.importe),
+            costo_unitario: formatCurrency(costoUnitario),
+            valor_inicial: formatCurrency(stockInicial * costoUnitario),
+            valor_final: formatCurrency(stockFinal * costoUnitario),
+            tuvo_movimiento: BUCKETS_ARQUEO.some((b) => reg[b] !== 0) || venta.importe !== 0,
+        };
+    })
+        // Fuera: productos sin stock en todo el período y sin movimientos
+        .filter((p) => p.tuvo_movimiento || p.stock_inicial !== 0 || p.stock_final !== 0)
+        .sort((a, b) => a.categoria.localeCompare(b.categoria, 'es') || a.nombre.localeCompare(b.nombre, 'es'));
+
+    const sumar = (campo) => productos.reduce((acc, p) => acc + p[campo], 0);
+    const resumen_inventario = {
+        total_productos: productos.length,
+        productos_con_movimiento: productos.filter((p) => p.tuvo_movimiento).length,
+        productos_bajo_minimo: productos.filter((p) => p.bajo_minimo).length,
+        productos_stock_negativo: productos.filter((p) => p.stock_final < 0 || p.stock_inicial < 0).length,
+        unidades_inicial: redondearCantidad(sumar('stock_inicial')),
+        unidades_ingresadas: redondearCantidad(sumar('ingresos')),
+        unidades_vendidas: redondearCantidad(sumar('ventas')),
+        unidades_devueltas: redondearCantidad(sumar('devoluciones') + sumar('anulaciones')),
+        unidades_ajustadas: redondearCantidad(sumar('ajustes')),
+        unidades_trasladadas: redondearCantidad(sumar('traslados')),
+        unidades_final: redondearCantidad(sumar('stock_final')),
+        valor_inicial: formatCurrency(sumar('valor_inicial')),
+        valor_final: formatCurrency(sumar('valor_final')),
+        importe_vendido: formatCurrency(sumar('importe_vendido')),
+    };
+
+    // ── 5. Caja: ventas cobradas por método de pago ─────────────────────────
+    const whereVentas = { createdAt: { [Op.between]: [start, end] } };
+    if (id_sucursal) whereVentas.id_sucursal = id_sucursal;
+
+    const ventas = await Venta.findAll({
+        where: { ...whereVentas, esta_activo: true },
+        attributes: ['id', 'subtotal', 'monto_descuento_global', 'total', 'cambio_entregado'],
+        include: [{ model: PagoVenta, as: 'pagos', attributes: ['metodo_pago', 'monto'] }],
+    });
+
+    const porMetodo = Object.fromEntries(METODOS_PAGO_VALIDOS.map((m) => [m, 0]));
+    let subtotalVentas = 0, descuentosVentas = 0, totalVentas = 0, totalCobrado = 0;
+
+    ventas.forEach((v) => {
+        subtotalVentas += parseFloat(v.subtotal) || 0;
+        descuentosVentas += parseFloat(v.monto_descuento_global) || 0;
+        totalVentas += parseFloat(v.total) || 0;
+
+        let cambioAplicado = false;
+        (v.pagos || []).forEach((p) => {
+            let monto = parseFloat(p.monto) || 0;
+            if (p.metodo_pago === 'EFECTIVO' && !cambioAplicado) {
+                monto -= parseFloat(v.cambio_entregado || 0);
+                cambioAplicado = true;
+            }
+            porMetodo[p.metodo_pago] = (porMetodo[p.metodo_pago] || 0) + monto;
+            totalCobrado += monto;
+        });
+    });
+
+    const anuladasAgg = await Venta.findOne({
+        where: { ...whereVentas, esta_activo: false },
+        attributes: [
+            [fn('COUNT', col('Venta.id')), 'cantidad'],
+            [fn('SUM', col('Venta.total')), 'total'],
+        ],
+        raw: true,
+    });
+
+    const whereDevol = { createdAt: { [Op.between]: [start, end] }, estado: 'COMPLETADA', esta_activo: true };
+    if (id_sucursal) whereDevol.id_sucursal = id_sucursal;
+    const devolucionesRows = await Devolucion.findAll({
+        where: whereDevol,
+        attributes: [
+            'tipo',
+            [fn('COUNT', col('Devolucion.id')), 'cantidad'],
+            [fn('SUM', col('monto_devuelto')), 'devuelto'],
+            [fn('SUM', col('monto_diferencia')), 'diferencia'],
+        ],
+        group: ['tipo'],
+        raw: true,
+    });
+
+    let cantDevoluciones = 0, montoDevuelto = 0, diferenciaCambios = 0;
+    devolucionesRows.forEach((d) => {
+        cantDevoluciones += parseInt(d.cantidad) || 0;
+        if (d.tipo === 'DEVOLUCION') montoDevuelto += parseFloat(d.devuelto) || 0;
+        if (d.tipo === 'CAMBIO') diferenciaCambios += parseFloat(d.diferencia) || 0;
+    });
+
+    const sumarMovimientos = async (tipo) => {
+        const where = { tipo, esta_activo: true, fecha: { [Op.between]: [start, end] } };
+        if (id_sucursal) where.sucursalId = id_sucursal;
+        const agg = await Movimiento.findOne({
+            where,
+            attributes: [[fn('SUM', col('Movimiento.monto')), 'total']],
+            raw: true,
+        });
+        return parseFloat(agg?.total || 0);
+    };
+    const otrosIngresos = await sumarMovimientos('INGRESO');
+    const egresos = await sumarMovimientos('EGRESO');
+
+    const caja = {
+        cantidad_ventas: ventas.length,
+        subtotal: formatCurrency(subtotalVentas),
+        descuentos: formatCurrency(descuentosVentas),
+        total_ventas: formatCurrency(totalVentas),
+        por_metodo: Object.fromEntries(Object.entries(porMetodo).map(([k, v]) => [k, formatCurrency(v)])),
+        total_cobrado: formatCurrency(totalCobrado),
+        devoluciones: formatCurrency(montoDevuelto),
+        diferencia_cambios: formatCurrency(diferenciaCambios),
+        otros_ingresos: formatCurrency(otrosIngresos),
+        egresos: formatCurrency(egresos),
+        balance_neto: formatCurrency(totalCobrado + diferenciaCambios - montoDevuelto + otrosIngresos - egresos),
+    };
+
+    const control = {
+        anuladas: {
+            cantidad: parseInt(anuladasAgg?.cantidad) || 0,
+            valor_total: formatCurrency(anuladasAgg?.total),
+        },
+        devoluciones: {
+            cantidad: cantDevoluciones,
+            monto: formatCurrency(montoDevuelto),
+        },
+        descuentos_otorgados: formatCurrency(descuentosVentas),
+    };
+
+    // ── 6. Sesiones de caja del período ──────────────────────────────────────
+    const whereSesion = { fecha_apertura: { [Op.between]: [start, end] } };
+    if (id_sucursal) whereSesion.id_sucursal = id_sucursal;
+
+    const sesiones = await SesionCaja.findAll({
+        where: whereSesion,
+        include: [{ model: Empleado, as: 'empleado', attributes: ['nombre', 'apellido_paterno'] }],
+        order: [['fecha_apertura', 'ASC']],
+    });
+
+    const ventasPorSesion = new Map();
+    if (sesiones.length > 0) {
+        const rows = await Venta.findAll({
+            where: { id_sesion_caja: { [Op.in]: sesiones.map((s) => s.id) }, esta_activo: true },
+            attributes: ['id_sesion_caja', [fn('COUNT', col('Venta.id')), 'cantidad'], [fn('SUM', col('Venta.total')), 'total']],
+            group: ['id_sesion_caja'],
+            raw: true,
+        });
+        rows.forEach((r) => ventasPorSesion.set(r.id_sesion_caja, r));
+    }
+
+    const sesiones_caja = sesiones.map((s) => {
+        const teorico = parseFloat(s.monto_teorico) || 0;
+        const cierre = parseFloat(s.monto_cierre) || 0;
+        const v = ventasPorSesion.get(s.id);
+        return {
+            id: s.id,
+            fecha_apertura: s.fecha_apertura,
+            fecha_cierre: s.fecha_cierre,
+            estado: s.estado,
+            cajero: `${s.empleado?.nombre || ''} ${s.empleado?.apellido_paterno || ''}`.trim(),
+            monto_apertura: formatCurrency(s.monto_apertura),
+            monto_teorico: formatCurrency(teorico),
+            monto_cierre: formatCurrency(cierre),
+            diferencia: s.estado === 'CERRADA' ? formatCurrency(cierre - teorico) : null,
+            cantidad_ventas: parseInt(v?.cantidad) || 0,
+            total_ventas: formatCurrency(v?.total),
+        };
+    });
+
+    const sucursal = id_sucursal ? await Sucursal.findByPk(id_sucursal, { attributes: ['nombre'] }) : null;
+
+    return {
+        periodo: { desde: rango.desde, hasta: rango.hasta },
+        sucursal: sucursal?.nombre || null,
+        resumen_inventario,
+        productos,
+        caja,
+        control,
+        sesiones_caja,
+    };
 };
